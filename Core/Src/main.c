@@ -1,0 +1,314 @@
+#include "main.h"
+#include "tim.h"
+#include "usart.h"
+#include "gpio.h"
+#include "adc.h"
+#include "rng.h"
+
+#include "Buzzer.h"
+#include "PWM.h"
+#include "LCD.h"
+#include "Joystick.h"
+#include "Utils.h"
+
+#include "Menu.h"
+#include "InputHandler.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <math.h>
+
+
+// Game run functions
+MenuState Game1_Run(void);
+MenuState Game2_Run(void);
+MenuState Game3_Run(void);
+
+
+// Buzzer setup using TIM2 Channel 3
+Buzzer_cfg_t buzzer_cfg = {
+    .htim = &htim2,
+    .channel = TIM_CHANNEL_3,
+    .tick_freq_hz = 1000000,
+    .min_freq_hz = 20,
+    .max_freq_hz = 20000,
+    .setup_done = 0
+};
+
+
+// Potentiometer is connected to PA6
+#define POT_CHANNEL ADC_CHANNEL_11
+
+uint16_t pot_value = 0;
+uint8_t buzzer_volume = 50;
+
+
+// LCD pin setup
+ST7789V2_cfg_t cfg0 = {
+    .setup_done = 0,
+    .spi = SPI2,
+    .RST = {.port = GPIOB, .pin = GPIO_PIN_2},
+    .BL = {.port = GPIOB, .pin = GPIO_PIN_1},
+    .DC = {.port = GPIOB, .pin = GPIO_PIN_11},
+    .CS = {.port = GPIOB, .pin = GPIO_PIN_12},
+    .MOSI = {.port = GPIOB, .pin = GPIO_PIN_15},
+    .SCLK = {.port = GPIOB, .pin = GPIO_PIN_13},
+    .dma = {.instance = DMA1, .channel = DMA1_Channel5}
+};
+
+
+// Joystick setup
+Joystick_cfg_t joystick_cfg = {
+    .adc = &hadc1,
+    .x_channel = ADC_CHANNEL_1,
+    .y_channel = ADC_CHANNEL_2,
+    .sampling_time = ADC_SAMPLETIME_47CYCLES_5,
+    .center_x = JOYSTICK_DEFAULT_CENTER_X,
+    .center_y = JOYSTICK_DEFAULT_CENTER_Y,
+    .deadzone = JOYSTICK_DEADZONE,
+    .setup_done = 0
+};
+
+Joystick_t joystick_data;
+
+
+// PWM setup for LED output
+PWM_cfg_t pwm_cfg = {
+    .htim = &htim4,
+    .channel = TIM_CHANNEL_1,
+    .tick_freq_hz = 1000000,
+    .min_freq_hz = 10,
+    .max_freq_hz = 50000,
+    .setup_done = 0
+};
+
+
+// Main menu object
+MenuSystem menu;
+
+
+// Timer counters
+volatile uint32_t g_tim6_ticks = 0;
+volatile uint32_t g_tim7_ticks = 0;
+
+#define DEBOUNCE_DELAY 200
+
+
+// STM32 setup functions
+void SystemClock_Config(void);
+void PeriphCommonClock_Config(void);
+
+
+// Sends printf text to the serial monitor
+int _write(int file, char *ptr, int len)
+{
+    HAL_UART_Transmit(&huart2, (uint8_t*)ptr, len, HAL_MAX_DELAY);
+    return len;
+}
+
+
+// Reads the PA6 potentiometer value
+uint16_t Read_Potentiometer_PA6(void)
+{
+    ADC_ChannelConfTypeDef sConfig = {0};
+
+    sConfig.Channel = POT_CHANNEL;
+    sConfig.Rank = ADC_REGULAR_RANK_1;
+    sConfig.SamplingTime = ADC_SAMPLETIME_47CYCLES_5;
+    sConfig.SingleDiff = ADC_SINGLE_ENDED;
+    sConfig.OffsetNumber = ADC_OFFSET_NONE;
+    sConfig.Offset = 0;
+
+    if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) {
+        Error_Handler();
+    }
+
+    HAL_ADC_Start(&hadc1);
+
+    if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK) {
+        pot_value = HAL_ADC_GetValue(&hadc1);
+    }
+
+    HAL_ADC_Stop(&hadc1);
+
+    return pot_value;
+}
+
+
+// Button interrupt is handled in InputHandler.c
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin);
+
+
+// Timer interrupt counters
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM6) {
+        g_tim6_ticks++;
+    }
+    else if (htim->Instance == TIM7) {
+        g_tim7_ticks++;
+    }
+}
+
+
+// Main program
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    PeriphCommonClock_Config();
+
+    MX_GPIO_Init();
+    MX_USART2_UART_Init();
+    MX_ADC1_Init();
+    MX_RNG_Init();
+
+    LCD_init(&cfg0);
+
+    MX_TIM2_Init();
+    buzzer_init(&buzzer_cfg);
+
+    MX_TIM4_Init();
+
+    MX_TIM6_Init();
+    MX_TIM7_Init();
+
+    HAL_TIM_Base_Start_IT(&htim6);
+
+    Input_Init();
+
+    Joystick_Init(&joystick_cfg);
+
+    LCD_Fill_Buffer(0);
+    LCD_Refresh(&cfg0);
+
+    LCD_printString("MENU SYSTEM", 40, 50, 1, 2);
+    LCD_printString("Starting...", 50, 100, 1, 2);
+    LCD_Refresh(&cfg0);
+
+    HAL_Delay(1000);
+
+    PWM_Init(&pwm_cfg);
+    PWM_SetFreq(&pwm_cfg, 1000);
+    PWM_SetDuty(&pwm_cfg, 50);
+
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+
+    pot_value = Read_Potentiometer_PA6();
+    buzzer_volume = (pot_value * 100) / 4095;
+
+    Menu_Init(&menu);
+
+    printf("Menu system initialized. Press BT3 to select.\n");
+
+    MenuState current_state = MENU_STATE_HOME;
+
+    while (1) {
+        pot_value = Read_Potentiometer_PA6();
+        buzzer_volume = (pot_value * 100) / 4095;
+
+        switch (current_state) {
+            case MENU_STATE_HOME:
+                current_state = Menu_Run(&menu);
+                break;
+
+            case MENU_STATE_GAME_1:
+                current_state = Game1_Run();
+                break;
+
+            case MENU_STATE_GAME_2:
+                current_state = Game2_Run();
+                break;
+
+            case MENU_STATE_GAME_3:
+                current_state = Game3_Run();
+                break;
+
+            default:
+                current_state = MENU_STATE_HOME;
+                break;
+        }
+    }
+
+    return 0;
+}
+
+
+// Clock setup generated by STM32CubeMX
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    if (HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+    RCC_OscInitStruct.PLL.PLLM = 1;
+    RCC_OscInitStruct.PLL.PLLN = 10;
+    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV7;
+    RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV2;
+    RCC_OscInitStruct.PLL.PLLR = RCC_PLLR_DIV2;
+
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
+        Error_Handler();
+    }
+
+    RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
+                                  RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+
+// ADC and RNG clock setup
+void PeriphCommonClock_Config(void)
+{
+    RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+    PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_RNG | RCC_PERIPHCLK_ADC;
+    PeriphClkInit.AdcClockSelection = RCC_ADCCLKSOURCE_PLLSAI1;
+    PeriphClkInit.RngClockSelection = RCC_RNGCLKSOURCE_PLLSAI1;
+    PeriphClkInit.PLLSAI1.PLLSAI1Source = RCC_PLLSOURCE_HSI;
+    PeriphClkInit.PLLSAI1.PLLSAI1M = 1;
+    PeriphClkInit.PLLSAI1.PLLSAI1N = 8;
+    PeriphClkInit.PLLSAI1.PLLSAI1P = RCC_PLLP_DIV7;
+    PeriphClkInit.PLLSAI1.PLLSAI1Q = RCC_PLLQ_DIV4;
+    PeriphClkInit.PLLSAI1.PLLSAI1R = RCC_PLLR_DIV2;
+    PeriphClkInit.PLLSAI1.PLLSAI1ClockOut = RCC_PLLSAI1_48M2CLK | RCC_PLLSAI1_ADC1CLK;
+
+    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+
+// Stays here if there is a hardware error
+void Error_Handler(void)
+{
+    __disable_irq();
+
+    while (1) {
+    }
+}
+
+
+#ifdef USE_FULL_ASSERT
+
+void assert_failed(uint8_t *file, uint32_t line)
+{
+}
+
+#endif
